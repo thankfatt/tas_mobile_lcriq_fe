@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -9,9 +8,6 @@ import 'services/command_history_store.dart';
 import 'services/python_backend.dart';
 
 class LcrController extends ChangeNotifier {
-  // Keep uncertain keys longer than the server TTL to cover request transit.
-  static const Duration _pendingCommandRetention = Duration(hours: 25);
-
   ConnectionSettings settings = const ConnectionSettings();
   LinkState deviceConnection = LinkState.disconnected;
   String deliveryState = 'UNKNOWN';
@@ -20,17 +16,7 @@ class LcrController extends ChangeNotifier {
   String? grossQuantityDisplay;
   String? grossPresetDisplay;
   String? currentTemperatureDisplay;
-  String? lastDeliveryQuantityDisplay;
-  String? lastDeliveryFlowDisplay;
-  String? lastDeliveryStartReadingDisplay;
-  String? lastDeliveryEndReadingDisplay;
-  String? lastDeliveryStartTime;
-  String? lastDeliveryEndTime;
-  String? lastDeliveryAverageTemperatureDisplay;
-  String? lastDeliveryProductNameDisplay;
-  String? lastDeliveryProductCodeDisplay;
-  String? lastDeliveryProductDescriptorDisplay;
-  String? lastDeliverySaleNumberDisplay;
+  LatestTransaction? latestTransaction;
   String? deviceId;
   String dataQuality = 'UNKNOWN';
   DateTime? lastUpdated;
@@ -39,18 +25,24 @@ class LcrController extends ChangeNotifier {
   final List<String> logs = <String>[];
   List<CommandHistoryEntry> commandHistory = <CommandHistoryEntry>[];
 
+  /// Được gọi khi BE trả 401 (token hết hạn/không hợp lệ) để UI quay về login.
+  VoidCallback? onSessionExpired;
+
+  String? _accessToken;
+  String? _role;
   PythonBackendApi? _api;
   final CommandHistoryStore _commandHistoryStore = CommandHistoryStore();
-  Timer? _pollTimer;
   bool _refreshing = false;
 
   bool get isConnected => deviceConnection == LinkState.connected;
   bool get isConnecting => deviceConnection == LinkState.connecting;
+  bool get isAdmin => _accessToken != null && _role == 'ADMIN';
   bool get canStart =>
-      isConnected && deliveryState == 'IDLE' && !commandInProgress;
-  bool get canStop => isConnected && _deliveryActive && !commandInProgress;
+      isAdmin && isConnected && deliveryState == 'IDLE' && !commandInProgress;
+  bool get canStop =>
+      isAdmin && isConnected && _deliveryActive && !commandInProgress;
   bool get canSetPreset =>
-      isConnected && deliveryState == 'IDLE' && !commandInProgress;
+      isAdmin && isConnected && deliveryState == 'IDLE' && !commandInProgress;
   bool get canEnd => canStop;
   bool get _deliveryActive =>
       deliveryState == 'ACTIVE' || deliveryState == 'ACTIVE_NO_FLOW';
@@ -72,33 +64,10 @@ class LcrController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<int> clearPendingCommandIds() async {
-    if (commandInProgress) {
-      throw const BackendException('Không thể xóa ID khi đang gửi lệnh');
-    }
-
-    final preferences = await SharedPreferences.getInstance();
-    final keysToRemove = preferences.getKeys().where((key) {
-      const prefix = 'lcr.pending_command.';
-      if (!key.startsWith(prefix)) return false;
-      final pendingKey = key.endsWith('.created_at')
-          ? key.substring(0, key.length - '.created_at'.length)
-          : key;
-      return pendingKey.endsWith('.START') ||
-          pendingKey.endsWith('.PAUSE') ||
-          pendingKey.endsWith('.END');
-    }).toList();
-    final idCount = keysToRemove
-        .where((key) => !key.endsWith('.created_at'))
-        .length;
-
-    for (final key in keysToRemove) {
-      await preferences.remove(key);
-    }
-
-    _log('Đã xóa $idCount ID lệnh đang giữ trên app');
+  void setAuthSession({String? accessToken, String? role}) {
+    _accessToken = accessToken;
+    _role = role;
     notifyListeners();
-    return idCount;
   }
 
   Future<void> applySettings(ConnectionSettings value) async {
@@ -111,6 +80,16 @@ class LcrController extends ChangeNotifier {
     await preferences.setInt('serverPort', value.serverPort);
     _log('Đã lưu Python server ${value.serverHost}:${value.serverPort}');
     notifyListeners();
+  }
+
+  /// Trả true nếu [error] là 401 và đã yêu cầu UI đăng nhập lại.
+  bool _handleUnauthorized(Object error) {
+    if (error is BackendException && error.isUnauthorized) {
+      _log('Phiên đăng nhập đã hết hạn, cần đăng nhập lại');
+      onSessionExpired?.call();
+      return true;
+    }
+    return false;
   }
 
   String _timestamp() {
@@ -132,9 +111,17 @@ class LcrController extends ChangeNotifier {
 
   Future<void> connect() async {
     if (isConnected || isConnecting) return;
-    _pollTimer?.cancel();
+    final accessToken = _accessToken;
+    if (accessToken == null || accessToken.isEmpty) {
+      deviceConnection = LinkState.error;
+      _reportError(
+        'Tài khoản kiểm thử cục bộ không có phiên Backend. '
+        'Hãy đăng nhập bằng tài khoản do Backend cấp.',
+      );
+      return;
+    }
     _api?.close();
-    final api = PythonBackendApi(settings);
+    final api = PythonBackendApi(settings, accessToken: accessToken);
     _api = api;
     deviceConnection = LinkState.connecting;
     deviceId = null;
@@ -148,23 +135,18 @@ class LcrController extends ChangeNotifier {
       await api.checkServerHealth();
       await _refreshDashboard(api);
       deviceConnection = LinkState.connected;
-      _log('Backend và thiết bị đã phản hồi');
-      _pollTimer = Timer.periodic(
-        const Duration(seconds: 5),
-        (_) => refreshData(),
-      );
+      _log('Backend và thiết bị đã phản hồi; dùng REFRESH để đọc lại');
       notifyListeners();
     } catch (e) {
       api.close();
       if (identical(_api, api)) _api = null;
       deviceConnection = LinkState.error;
       _reportError('$e');
+      _handleUnauthorized(e);
     }
   }
 
   Future<void> disconnect() async {
-    _pollTimer?.cancel();
-    _pollTimer = null;
     _api?.close();
     _api = null;
     deviceConnection = LinkState.disconnected;
@@ -174,17 +156,8 @@ class LcrController extends ChangeNotifier {
     grossQuantityDisplay = null;
     grossPresetDisplay = null;
     currentTemperatureDisplay = null;
-    lastDeliveryQuantityDisplay = null;
-    lastDeliveryFlowDisplay = null;
-    lastDeliveryStartReadingDisplay = null;
-    lastDeliveryEndReadingDisplay = null;
-    lastDeliveryStartTime = null;
-    lastDeliveryEndTime = null;
-    lastDeliveryAverageTemperatureDisplay = null;
-    lastDeliveryProductNameDisplay = null;
-    lastDeliveryProductCodeDisplay = null;
-    lastDeliveryProductDescriptorDisplay = null;
-    lastDeliverySaleNumberDisplay = null;
+    latestTransaction = null;
+    deviceId = null;
     dataQuality = 'UNKNOWN';
     lastUpdated = null;
     lastError = null;
@@ -206,6 +179,7 @@ class LcrController extends ChangeNotifier {
     } catch (e) {
       deviceConnection = LinkState.error;
       _reportError('$e');
+      _handleUnauthorized(e);
     }
   }
 
@@ -215,75 +189,61 @@ class LcrController extends ChangeNotifier {
     try {
       final response = await api.readDashboard();
       final dashboard = _map(response['data'], 'data');
-      final rawDeviceId = dashboard['device_id'];
-      deviceId = rawDeviceId is String && rawDeviceId.trim().isNotEmpty
-          ? rawDeviceId.trim()
-          : null;
+      final device = _map(dashboard['device'], 'device');
+      final identity = _map(device['identity'], 'device.identity');
       final measurements = _map(dashboard['measurements'], 'measurements');
-      final details = _map(dashboard['delivery_details'], 'delivery_details');
-      final status = _map(dashboard['device_status'], 'device_status');
-      final lastDelivery = _map(dashboard['last_delivery'], 'last_delivery');
+      final status = _map(dashboard['status'], 'status');
+      final delivery = _map(dashboard['delivery'], 'delivery');
+      final deliveryStatus = _map(
+        delivery['delivery_status'],
+        'delivery.delivery_status',
+      );
+      final transaction = delivery['latest_transaction'];
+      latestTransaction = transaction == null
+          ? null
+          : LatestTransaction.fromJson(
+              _map(transaction, 'delivery.latest_transaction'),
+            );
+      final productId = identity['product_id'];
+      final productName = identity['product_name'];
+      deviceId = productId == null && productName == null
+          ? 'LCR.iQ'
+          : '${productName ?? 'LCR.iQ'} #${productId ?? '—'}';
+
       final quantityField = _field(measurements, 'gross_quantity');
-      final presetField = _field(details, 'gross_preset');
-      final delivery = status['delivery_state'];
-      deliveryState = delivery is Map
-          ? '${delivery['value'] ?? 'UNKNOWN'}'.toUpperCase()
-          : 'UNKNOWN';
       grossQuantity = _number(quantityField?['value']);
-      grossPreset = _number(presetField?['value']);
       grossQuantityDisplay = _display(quantityField, grossQuantity);
-      grossPresetDisplay = _display(presetField, grossPreset);
       currentTemperatureDisplay = _displayField(
         _field(measurements, 'temperature'),
       );
-      lastDeliveryQuantityDisplay = _displayField(
-        _field(lastDelivery, 'gross_quantity'),
-      );
-      lastDeliveryFlowDisplay = _displayField(
-        _field(lastDelivery, 'average_flow_rate'),
-      );
-      lastDeliveryStartReadingDisplay = _displayField(
-        _field(lastDelivery, 'gross_start_reading'),
-      );
-      lastDeliveryEndReadingDisplay = _displayField(
-        _field(lastDelivery, 'gross_end_reading'),
-      );
-      lastDeliveryStartTime = _displayField(_field(lastDelivery, 'start_time'));
-      lastDeliveryEndTime = _displayField(_field(lastDelivery, 'end_time'));
-      lastDeliveryAverageTemperatureDisplay = _displayField(
-        _field(lastDelivery, 'average_temperature'),
-      );
-      lastDeliveryProductNameDisplay = _displayField(
-        _field(lastDelivery, 'product_name'),
-      );
-      lastDeliveryProductCodeDisplay = _displayField(
-        _field(lastDelivery, 'product_code'),
-      );
-      lastDeliveryProductDescriptorDisplay = _displayField(
-        _field(lastDelivery, 'product_descriptor'),
-      );
-      lastDeliverySaleNumberDisplay = _displayField(
-        _field(lastDelivery, 'sale_number'),
-      );
-      final meta = _map(response['meta'], 'meta');
-      dataQuality = '${meta['data_quality'] ?? 'UNKNOWN'}'.toUpperCase();
+      final preset = _map(measurements['preset'], 'measurements.preset');
+      final presetValue = preset['gross_value'];
+      grossPreset = _number(presetValue);
+      grossPresetDisplay = _display({
+        'value': presetValue,
+        'unit': preset['unit'],
+      }, grossPreset);
+
+      final isDeliveryActive = deliveryStatus['delivery_active'];
+      final isFlowActive = deliveryStatus['flow_active'];
+      if (isDeliveryActive is! bool || isFlowActive is! bool) {
+        deliveryState = 'UNKNOWN';
+      } else if (deliveryStatus['beginning'] == true) {
+        deliveryState = 'STARTING';
+      } else if (deliveryStatus['queued'] == true) {
+        deliveryState = 'QUEUED';
+      } else if (isDeliveryActive && isFlowActive) {
+        deliveryState = 'ACTIVE';
+      } else if (isDeliveryActive) {
+        deliveryState = 'ACTIVE_NO_FLOW';
+      } else {
+        deliveryState = 'IDLE';
+      }
+
+      dataQuality = '${status['data_quality'] ?? 'UNKNOWN'}'.toUpperCase();
       lastUpdated = DateTime.now();
-      await _resolvePendingCommands();
     } finally {
       _refreshing = false;
-    }
-  }
-
-  Future<void> _resolvePendingCommands() async {
-    if (deviceId == null) return;
-    final state = deliveryState.toUpperCase();
-    final resolved = <String>[
-      if (state == 'ACTIVE' || state == 'ACTIVE_NO_FLOW') 'START',
-      if (state == 'ACTIVE_NO_FLOW' || state == 'IDLE') 'PAUSE',
-      if (state == 'IDLE') 'END',
-    ];
-    for (final operation in resolved) {
-      await _clearCommandId(operation);
     }
   }
 
@@ -305,13 +265,14 @@ class LcrController extends ChangeNotifier {
 
   static String? _display(Map<String, dynamic>? field, double? value) {
     final displayValue = field?['displayValue'];
-    if (displayValue is String &&
-        displayValue.isNotEmpty &&
-        displayValue != 'UNKNOWN' &&
-        displayValue != 'ERROR') {
-      return displayValue;
-    }
-    return value?.toStringAsFixed(2);
+    final text =
+        displayValue is String &&
+            displayValue.isNotEmpty &&
+            displayValue != 'UNKNOWN' &&
+            displayValue != 'ERROR'
+        ? displayValue
+        : value?.toStringAsFixed(2);
+    return _withUnit(text, field?['unit']);
   }
 
   static String? _displayField(Map<String, dynamic>? field) {
@@ -319,93 +280,44 @@ class LcrController extends ChangeNotifier {
     if (displayValue is String && displayValue.isNotEmpty) {
       if (displayValue.startsWith('UNKNOWN')) return 'Chưa xác định';
       if (displayValue == 'ERROR') return 'Lỗi đọc dữ liệu';
-      return displayValue;
+      return _withUnit(displayValue, field?['unit']);
     }
     final value = field?['value'];
-    if (value != null) return '$value';
+    if (value != null) return _withUnit('$value', field?['unit']);
     return null;
   }
 
+  static String? _withUnit(String? value, Object? unit) {
+    if (value == null) return null;
+    return unit is String && unit.isNotEmpty ? '$value $unit' : value;
+  }
+
   Future<void> setPreset(double value) =>
-      _sendCommand('Set Gross Preset', (api, _) => api.setGrossPreset(value));
+      _sendCommand('Set Gross Preset', (api) => api.setGrossPreset(value));
 
-  Future<List<Map<String, dynamic>>> readSystemLogs() {
+  Future<List<Map<String, dynamic>>> readMeasurementSessions() async {
     final api = _api;
-    final id = deviceId;
-    if (api == null || !isConnected || id == null) {
-      throw const BackendException('Chưa kết nối hoặc chưa đọc được Serial ID');
+    if (api == null) {
+      throw const BackendException(
+        'Hãy kết nối Backend trước khi xem measurement session',
+      );
     }
-    return api.readSystemLogs(id);
-  }
-
-  Future<List<Map<String, dynamic>>> readDeviceLogs() {
-    final api = _api;
-    final id = deviceId;
-    if (api == null || !isConnected || id == null) {
-      throw const BackendException('Chưa kết nối hoặc chưa đọc được Serial ID');
+    try {
+      return await api.readMeasurementSessions();
+    } catch (error) {
+      _handleUnauthorized(error);
+      rethrow;
     }
-    return api.readDeviceLogs(id);
   }
 
-  Future<void> startDelivery() => _sendCommand(
-    'START',
-    (api, commandId) => api.startDelivery(commandId!),
-    commandOperation: 'START',
-  );
+  Future<void> startDelivery() =>
+      _sendCommand('START', (api) => api.startDelivery(), recordHistory: true);
 
-  Future<void> stopDelivery() => _sendCommand(
-    'STOP',
-    (api, commandId) => api.stopDelivery(commandId!),
-    commandOperation: 'PAUSE',
-  );
+  Future<void> stopDelivery() =>
+      _sendCommand('STOP', (api) => api.stopDelivery(), recordHistory: true);
 
-  Future<void> pauseDelivery() => _sendCommand(
-    'PAUSE',
-    (api, commandId) => api.pauseDelivery(commandId!),
-    commandOperation: 'PAUSE',
-  );
-
-  Future<void> endDelivery() => _sendCommand(
-    'END',
-    (api, commandId) => api.endDelivery(commandId!),
-    commandOperation: 'END',
-  );
-
-  String _pendingCommandIdKey(String operation) {
-    final id = deviceId;
-    if (id == null || id.isEmpty) {
-      throw const BackendException('Chưa đọc được Serial ID của thiết bị');
-    }
-    return 'lcr.pending_command.${Uri.encodeComponent(id)}.$operation';
-  }
-
-  Future<String> _commandIdFor(String operation) async {
-    final preferences = await SharedPreferences.getInstance();
-    final key = _pendingCommandIdKey(operation);
-    final createdAtKey = '$key.created_at';
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final existingId = preferences.getString(key);
-    final createdAt = preferences.getInt(createdAtKey);
-    if (existingId != null &&
-        createdAt != null &&
-        now - createdAt <= _pendingCommandRetention.inMilliseconds) {
-      return existingId;
-    }
-
-    await preferences.remove(key);
-    await preferences.remove(createdAtKey);
-    final commandId = _newCommandId();
-    await preferences.setInt(createdAtKey, now);
-    await preferences.setString(key, commandId);
-    return commandId;
-  }
-
-  Future<void> _clearCommandId(String operation) async {
-    final preferences = await SharedPreferences.getInstance();
-    final key = _pendingCommandIdKey(operation);
-    await preferences.remove(key);
-    await preferences.remove('$key.created_at');
-  }
+  Future<void> endDelivery() =>
+      _sendCommand('END', (api) => api.endDelivery(), recordHistory: true);
 
   static String _newCommandId() {
     final bytes = List<int>.generate(16, (_) => Random.secure().nextInt(256));
@@ -421,12 +333,8 @@ class LcrController extends ChangeNotifier {
 
   Future<void> _sendCommand(
     String label,
-    Future<Map<String, dynamic>> Function(
-      PythonBackendApi api,
-      String? commandId,
-    )
-    command, {
-    String? commandOperation,
+    Future<Map<String, dynamic>> Function(PythonBackendApi api) command, {
+    bool recordHistory = false,
   }) async {
     final api = _api;
     if (api == null || !isConnected || commandInProgress) return;
@@ -434,23 +342,21 @@ class LcrController extends ChangeNotifier {
     lastError = null;
     _log('Gửi lệnh $label');
     notifyListeners();
-    String? commandId;
     String? historyAttemptId;
     var requestMayHaveReachedBackend = false;
     try {
-      if (commandOperation != null) {
+      if (recordHistory) {
         final commandDeviceId = deviceId;
         if (commandDeviceId == null) {
-          throw const BackendException('Chưa đọc được Serial ID của thiết bị');
+          throw const BackendException('Chưa đọc được thông tin thiết bị');
         }
-        commandId = await _commandIdFor(commandOperation);
         historyAttemptId = _newCommandId();
         commandHistory = await _commandHistoryStore.add(
           CommandHistoryEntry(
             attemptId: historyAttemptId,
             deviceId: commandDeviceId,
             operation: label,
-            commandId: commandId,
+            commandId: historyAttemptId,
             timestamp: DateTime.now().toIso8601String(),
             status: 'SENDING',
             detail: 'Đang gửi yêu cầu đến Python backend',
@@ -459,7 +365,7 @@ class LcrController extends ChangeNotifier {
         notifyListeners();
       }
       requestMayHaveReachedBackend = true;
-      final result = await command(api, commandId);
+      final result = await command(api);
       final state = result['state'];
       final message = result['message'];
       final stateName = '$state'.toUpperCase();
@@ -478,9 +384,6 @@ class LcrController extends ChangeNotifier {
           detail: resultDetail,
         );
         notifyListeners();
-      }
-      if (commandOperation != null && !outcomeUnknown) {
-        await _clearCommandId(commandOperation);
       }
       if (outcomeUnknown || result['success'] == false) {
         _reportError(
@@ -505,14 +408,10 @@ class LcrController extends ChangeNotifier {
           _log('Không thể cập nhật lịch sử lệnh: $historyError');
         }
       }
-      if (commandOperation != null &&
-          commandId != null &&
-          requestMayHaveReachedBackend &&
-          !ambiguous) {
-        await _clearCommandId(commandOperation);
-      }
       _reportError('$label thất bại: $e');
-      if (requestMayHaveReachedBackend) await refreshData();
+      if (_handleUnauthorized(e)) return;
+      final mayHaveExecuted = e is! BackendException || e.ambiguous;
+      if (requestMayHaveReachedBackend && mayHaveExecuted) await refreshData();
     } finally {
       commandInProgress = false;
       notifyListeners();
@@ -521,7 +420,6 @@ class LcrController extends ChangeNotifier {
 
   @override
   void dispose() {
-    _pollTimer?.cancel();
     _api?.close();
     super.dispose();
   }

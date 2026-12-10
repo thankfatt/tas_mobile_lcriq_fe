@@ -5,17 +5,57 @@ import 'dart:io';
 import '../models.dart';
 
 class BackendException implements Exception {
-  const BackendException(this.message, {this.ambiguous = false});
+  const BackendException(
+    this.message, {
+    this.ambiguous = false,
+    this.statusCode,
+    this.code,
+  });
 
   final String message;
+
+  /// true khi request có thể đã tới thiết bị nhưng kết quả chưa rõ
+  /// (timeout, mất kết nối, 5xx, COMMAND_OUTCOME_UNKNOWN...).
   final bool ambiguous;
+  final int? statusCode;
+
+  /// `error.code` trong envelope lỗi của BE (VALIDATION_ERROR, DEVICE_BUSY...).
+  final String? code;
+
+  /// Token thiếu/sai/hết hạn: cần đăng nhập lại.
+  bool get isUnauthorized => statusCode == 401;
 
   @override
-  String toString() => message;
+  String toString() {
+    final details = <String>[
+      ?code,
+      if (statusCode != null) 'HTTP $statusCode',
+    ];
+    return details.isEmpty ? message : '$message (${details.join(', ')})';
+  }
+}
+
+/// Lỗi mà BE từ chối trước khi gửi lệnh xuống thiết bị, nên chắc chắn lệnh
+/// chưa được thực thi và có thể báo FAILED thay vì UNKNOWN.
+const _notExecutedCodes = <String>{
+  'VALIDATION_ERROR',
+  'DEVICE_BUSY',
+  'PENDING_DEVICE_REQUEST',
+  'DEVICE_NOT_CONNECTED',
+  'DEVICE_ACCESS_TIMEOUT',
+  'DELIVERY_PRECONDITION_FAILED',
+  'DEVICE_COMMAND_REJECTED',
+};
+
+bool _isDefinitelyNotExecuted(int status, String? code) {
+  if (status == 401 || status == 403 || status == 404 || status == 422) {
+    return true;
+  }
+  return code != null && _notExecutedCodes.contains(code);
 }
 
 class PythonBackendApi {
-  PythonBackendApi(ConnectionSettings settings)
+  PythonBackendApi(ConnectionSettings settings, {required this.accessToken})
     : _baseUri = Uri(
         scheme: 'http',
         host: settings.serverHost,
@@ -25,6 +65,7 @@ class PythonBackendApi {
   }
 
   final Uri _baseUri;
+  final String accessToken;
   final HttpClient _client = HttpClient();
 
   Future<void> checkServerHealth() async {
@@ -35,53 +76,52 @@ class PythonBackendApi {
   }
 
   Future<Map<String, dynamic>> readDashboard() async {
-    return _request('GET', '/api/v1/device/dashboard');
+    return _request('GET', '/api/v1/dashboard');
   }
 
-  Future<List<Map<String, dynamic>>> readSystemLogs(String deviceId) =>
-      _readLogs('system', deviceId);
+  Future<Map<String, dynamic>> readDeviceStatus() =>
+      _request('GET', '/api/v1/device/status');
 
-  Future<List<Map<String, dynamic>>> readDeviceLogs(String deviceId) =>
-      _readLogs('device', deviceId);
+  Future<Map<String, dynamic>> readDeliveryDetails() =>
+      _request('GET', '/api/v1/device/delivery-details');
 
-  Future<List<Map<String, dynamic>>> _readLogs(
-    String logType,
-    String deviceId,
-  ) async {
-    final path =
-        '/api/v1/logs/$logType?device_id=${Uri.encodeQueryComponent(deviceId)}';
-    final response = await _request('GET', path);
-    final data = response['data'];
-    if (data is! List) {
-      throw const BackendException('Backend trả danh sách log không hợp lệ');
+  Future<List<Map<String, dynamic>>> readMeasurementSessions() async {
+    final response = await _request(
+      'GET',
+      '/api/v1/measurements/sessions?skip=0&limit=100',
+    );
+    final items = response['items'];
+    if (items is! List) {
+      throw const BackendException(
+        'Backend không trả danh sách measurement session hợp lệ',
+      );
     }
-    return data.map((entry) {
+    return items.map((entry) {
       if (entry is! Map<String, dynamic>) {
         throw const BackendException(
-          'Backend trả một bản ghi log không hợp lệ',
+          'Backend trả một measurement session không hợp lệ',
         );
       }
       return entry;
     }).toList();
   }
 
+  /// BE nhận Decimal tối đa 4 chữ số thập phân (PresetRequest); làm tròn
+  /// để tránh lỗi 422 do sai số dấu phẩy động (vd 0.30000000000000004).
   Future<Map<String, dynamic>> setGrossPreset(double value) => _command(
     'POST',
     '/api/delivery/preset',
-    {'value': value, 'field_number': 5},
+    {'value': double.parse(value.toStringAsFixed(4)), 'field_number': 5},
   );
 
-  Future<Map<String, dynamic>> startDelivery(String commandId) =>
-      _command('POST', '/api/delivery/start', {'command_id': commandId});
+  Future<Map<String, dynamic>> startDelivery() =>
+      _command('POST', '/api/delivery/start', {});
 
-  Future<Map<String, dynamic>> stopDelivery(String commandId) =>
-      _command('POST', '/api/delivery/stop', {'command_id': commandId});
+  Future<Map<String, dynamic>> stopDelivery() =>
+      _command('POST', '/api/delivery/stop');
 
-  Future<Map<String, dynamic>> pauseDelivery(String commandId) =>
-      _command('POST', '/api/delivery/pause', {'command_id': commandId});
-
-  Future<Map<String, dynamic>> endDelivery(String commandId) =>
-      _command('POST', '/api/delivery/end', {'command_id': commandId});
+  Future<Map<String, dynamic>> endDelivery() =>
+      _command('POST', '/api/delivery/end');
 
   Future<Map<String, dynamic>> _command(
     String method,
@@ -99,6 +139,10 @@ class PythonBackendApi {
     try {
       final request = await _client.openUrl(method, _baseUri.resolve(path));
       request.headers.contentType = ContentType.json;
+      request.headers.set(
+        HttpHeaders.authorizationHeader,
+        'Bearer $accessToken',
+      );
       if (body != null) request.write(jsonEncode(body));
 
       final response = await request.close().timeout(
@@ -115,11 +159,17 @@ class PythonBackendApi {
         );
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
+        // BE trả {"success": false, "error": {"code", "message"}, "meta": {...}}
         final error = decoded['error'];
-        final message = error is Map ? error['message'] : null;
+        final message = error is Map ? error['message'] : decoded['detail'];
+        final code = error is Map && error['code'] is String
+            ? error['code'] as String
+            : null;
         throw BackendException(
-          '${message ?? 'HTTP ${response.statusCode}'}',
-          ambiguous: true,
+          message is String ? message : 'HTTP ${response.statusCode}',
+          ambiguous: !_isDefinitelyNotExecuted(response.statusCode, code),
+          statusCode: response.statusCode,
+          code: code,
         );
       }
       return decoded;

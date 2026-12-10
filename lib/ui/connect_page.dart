@@ -103,8 +103,9 @@ class _ConnectPageState extends State<ConnectPage> {
                   'nhập 127.0.0.1.\n'
                   '• Wi-Fi: nhập IP LAN của máy tính; chạy Python server với '
                   '--host 0.0.0.0 và cho phép port 5001 qua firewall mạng riêng.\n'
-                  'Điện thoại và máy tính phải cùng mạng. API hiện chưa có '
-                  'xác thực, không mở ra Internet/mạng công cộng. IP/Port của '
+                  'Điện thoại và máy tính phải cùng mạng. Đăng nhập bằng tài '
+                  'khoản Backend để nhận JWT; chỉ ADMIN mới được điều khiển. '
+                  'Không mở API ra Internet/mạng công cộng. IP/Port của '
                   'LCR.iQ được cấu hình riêng ở Python server.',
                 ),
               ),
@@ -119,7 +120,7 @@ class _ConnectPageState extends State<ConnectPage> {
                   ),
                 ),
                 icon: const Icon(Icons.history),
-                label: const Text('XEM LỊCH SỬ LỆNH / COMMAND_ID'),
+                label: const Text('XEM LỊCH SỬ YÊU CẦU TRÊN APP'),
               ),
             ),
             const SizedBox(height: 16),

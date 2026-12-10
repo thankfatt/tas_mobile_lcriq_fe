@@ -3,8 +3,9 @@ import 'package:flutter/services.dart';
 
 import '../controller.dart';
 import '../models.dart';
+import '../services/auth_service.dart';
 import 'connect_page.dart';
-import 'logs_database_page.dart';
+import 'measurement_sessions_page.dart';
 
 Color linkColor(LinkState state) {
   switch (state) {
@@ -25,8 +26,16 @@ Future<void> openConnectPage(BuildContext context, LcrController controller) =>
     ).push(MaterialPageRoute<void>(builder: (_) => ConnectPage(c: controller)));
 
 class HomePage extends StatelessWidget {
-  const HomePage({super.key, required this.c});
+  const HomePage({
+    super.key,
+    required this.c,
+    required this.user,
+    required this.onOpenUserPage,
+  });
+
   final LcrController c;
+  final AuthUser user;
+  final VoidCallback onOpenUserPage;
 
   @override
   Widget build(BuildContext context) {
@@ -41,13 +50,12 @@ class HomePage extends StatelessWidget {
             title: Text(c.title),
             actions: [
               IconButton(
-                tooltip: 'Log từ database',
+                tooltip: 'Measurement sessions',
                 icon: const Icon(Icons.storage_outlined),
-                onPressed: c.isConnected && c.deviceId != null
+                onPressed: c.isConnected
                     ? () => Navigator.of(context).push(
                         MaterialPageRoute<void>(
-                          builder: (_) =>
-                              LogsDatabasePage(c: c, deviceId: c.deviceId!),
+                          builder: (_) => MeasurementSessionsPage(c: c),
                         ),
                       )
                     : null,
@@ -58,6 +66,11 @@ class HomePage extends StatelessWidget {
                 onPressed: (c.isConnected || c.isConnecting)
                     ? null
                     : () => openConnectPage(context, c),
+              ),
+              IconButton(
+                tooltip: 'Tài khoản ${user.username}',
+                icon: const Icon(Icons.account_circle_outlined),
+                onPressed: onOpenUserPage,
               ),
             ],
           ),
@@ -72,7 +85,7 @@ class HomePage extends StatelessWidget {
                       const SizedBox(height: 10),
                       _DataCard(c: c),
                       const SizedBox(height: 10),
-                      _LastDeliveryCard(c: c),
+                      _LatestTransactionCard(c: c),
                     ],
                   ),
                 ),
@@ -240,26 +253,25 @@ class _DataCard extends StatelessWidget {
   }
 }
 
-class _LastDeliveryCard extends StatelessWidget {
-  const _LastDeliveryCard({required this.c});
+class _LatestTransactionCard extends StatelessWidget {
+  const _LatestTransactionCard({required this.c});
+
   final LcrController c;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final rows = <(String, String)>[
-      ('Số giao dịch (ID)', c.lastDeliverySaleNumberDisplay ?? '—'),
-      ('Lưu lượng giao dịch', c.lastDeliveryFlowDisplay ?? '—'),
-      ('Lượng giao dịch gross', c.lastDeliveryQuantityDisplay ?? '—'),
-      ('Chỉ số đầu (Field 100)', c.lastDeliveryStartReadingDisplay ?? '—'),
-      ('Chỉ số cuối (Field 17)', c.lastDeliveryEndReadingDisplay ?? '—'),
-      ('Thời gian bắt đầu', c.lastDeliveryStartTime ?? '—'),
-      ('Thời gian kết thúc', c.lastDeliveryEndTime ?? '—'),
-      ('Nhiệt độ trung bình', c.lastDeliveryAverageTemperatureDisplay ?? '—'),
-      ('Mã sản phẩm', c.lastDeliveryProductCodeDisplay ?? '—'),
-      ('Tên sản phẩm', c.lastDeliveryProductDescriptorDisplay ?? '—'),
-      ('Mô tả sản phẩm', c.lastDeliveryProductNameDisplay ?? 'Chưa xác định'),
-    ];
+    final transaction = c.latestTransaction;
+    final rows = transaction == null
+        ? const <(String, String)>[]
+        : <(String, String)>[
+            ('Số giao dịch', transaction.saleNumber ?? '—'),
+            ('Mã sản phẩm', transaction.productNumber ?? '—'),
+            ('Thời gian bắt đầu', transaction.startTime ?? '—'),
+            ('Thời gian kết thúc', transaction.finishTime ?? '—'),
+            ('Sản lượng Gross', transaction.grossQuantity ?? '—'),
+            ('Sản lượng Net', transaction.netQuantity ?? '—'),
+          ];
 
     return Card(
       elevation: 0,
@@ -273,45 +285,47 @@ class _LastDeliveryCard extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
               child: Text(
-                'Giao dịch gần nhất',
+                'Giao dịch mới nhất',
                 style: Theme.of(context).textTheme.titleMedium,
               ),
             ),
-            for (var i = 0; i < rows.length; i++) ...[
-              if (i > 0) Divider(height: 1, color: colors.outlineVariant),
+            if (transaction == null)
               Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 10,
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: Text(
+                  c.isConnected
+                      ? 'Backend chưa trả thông tin giao dịch'
+                      : 'Kết nối thiết bị để tải thông tin giao dịch',
+                  style: TextStyle(color: colors.onSurfaceVariant),
                 ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        rows[i].$1,
-                        style: const TextStyle(fontWeight: FontWeight.w600),
+              )
+            else
+              for (var i = 0; i < rows.length; i++) ...[
+                if (i > 0) Divider(height: 1, color: colors.outlineVariant),
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          rows[i].$1,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
                       ),
-                    ),
-                    Expanded(
-                      child: Text(
-                        rows[i].$2,
-                        textAlign: TextAlign.end,
-                        overflow: TextOverflow.ellipsis,
+                      Expanded(
+                        child: Text(
+                          rows[i].$2,
+                          textAlign: TextAlign.end,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-            ],
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
-              child: Text(
-                'Field 17 '
-                'là chỉ số kết thúc giao dịch. Mã/mô tả sản phẩm lấy từ product '
-                'đang active; tên sản phẩm chưa có field LCR.iQ được xác nhận.',
-                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 12),
-              ),
-            ),
+              ],
           ],
         ),
       ),
@@ -374,6 +388,17 @@ class _Controls extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (connected && !c.isAdmin)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                'Tài khoản chỉ xem; thao tác điều khiển yêu cầu quyền ADMIN.',
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ),
           Row(
             children: [
               Expanded(

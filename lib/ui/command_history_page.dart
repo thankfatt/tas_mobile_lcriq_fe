@@ -8,51 +8,6 @@ class CommandHistoryPage extends StatelessWidget {
 
   final LcrController c;
 
-  Future<void> _clearPendingIds(BuildContext context) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Xóa command_id đang giữ?'),
-        content: const Text(
-          'Thao tác này chỉ xóa ID lưu trên app, không hủy lệnh hoặc xóa '
-          'bản ghi ở Python backend. Lần gửi sau sẽ tạo ID mới và backend '
-          'có thể xem đó là một lệnh mới để gửi tới thiết bị. Chỉ tiếp tục '
-          'sau khi đã xác minh trạng thái thực tế của LCRiQ.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('HỦY'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('XÓA ID'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !context.mounted) return;
-
-    try {
-      final count = await c.clearPendingCommandIds();
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            count == 0
-                ? 'Không có command_id đang chờ'
-                : 'Đã xóa $count command_id lưu trên app',
-          ),
-        ),
-      );
-    } catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Không thể xóa command_id: $e')));
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
@@ -74,22 +29,11 @@ class CommandHistoryPage extends StatelessWidget {
                 child: Padding(
                   padding: const EdgeInsets.all(12),
                   child: Text(
-                    'Lịch sử được lưu trên app. Trạng thái “BE đã phản hồi” '
-                    'không đồng nghĩa thiết bị chắc chắn đã thực hiện lệnh. '
-                    'Xóa ID không xóa lệnh đã ghi ở backend.',
+                    'Lịch sử yêu cầu được lưu trên app. Backend mới không '
+                    'hỗ trợ command_id/idempotency; khi mất phản hồi, hãy '
+                    'kiểm tra trạng thái thiết bị trước khi gửi lại lệnh.',
                     style: TextStyle(color: colors.onErrorContainer),
                   ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: OutlinedButton.icon(
-                  onPressed: c.commandInProgress
-                      ? null
-                      : () => _clearPendingIds(context),
-                  icon: const Icon(Icons.delete_sweep_outlined),
-                  label: const Text('XÓA COMMAND_ID ĐANG GIỮ'),
                 ),
               ),
               const SizedBox(height: 8),
@@ -156,7 +100,7 @@ class _HistoryCard extends StatelessWidget {
             Text(localTime, style: Theme.of(context).textTheme.bodySmall),
             const SizedBox(height: 8),
             _HistoryValue(label: 'Thiết bị', value: entry.deviceId),
-            _HistoryValue(label: 'command_id', value: entry.commandId),
+            _HistoryValue(label: 'Mã yêu cầu trên app', value: entry.attemptId),
             if (entry.detail.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
