@@ -114,6 +114,12 @@ class PythonBackendApi {
     {'value': double.parse(value.toStringAsFixed(4)), 'field_number': 5},
   );
 
+  Future<Map<String, dynamic>> setProductId(int productId) => _command(
+    'POST',
+    '/api/v1/device/product-id',
+    {'product_id': productId},
+  );
+
   Future<Map<String, dynamic>> startDelivery() =>
       _command('POST', '/api/delivery/start', {});
 

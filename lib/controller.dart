@@ -43,6 +43,8 @@ class LcrController extends ChangeNotifier {
       isAdmin && isConnected && _deliveryActive && !commandInProgress;
   bool get canSetPreset =>
       isAdmin && isConnected && deliveryState == 'IDLE' && !commandInProgress;
+  bool get canSelectProduct =>
+      isAdmin && isConnected && deliveryState == 'IDLE' && !commandInProgress;
   bool get canEnd => canStop;
   bool get _deliveryActive =>
       deliveryState == 'ACTIVE' || deliveryState == 'ACTIVE_NO_FLOW';
@@ -294,6 +296,9 @@ class LcrController extends ChangeNotifier {
 
   Future<void> setPreset(double value) =>
       _sendCommand('Set Gross Preset', (api) => api.setGrossPreset(value));
+
+  Future<void> setProductId(int productId) =>
+      _sendCommand('Select Product', (api) => api.setProductId(productId));
 
   Future<List<Map<String, dynamic>>> readMeasurementSessions() async {
     final api = _api;

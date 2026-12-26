@@ -380,6 +380,14 @@ class _Controls extends StatelessWidget {
     if (value != null) await c.setPreset(value);
   }
 
+  Future<void> _selectProduct(BuildContext context) async {
+    final productId = await showDialog<int>(
+      context: context,
+      builder: (_) => const _ProductDialog(),
+    );
+    if (productId != null) await c.setProductId(productId);
+  }
+
   @override
   Widget build(BuildContext context) {
     final connected = c.isConnected;
@@ -437,6 +445,16 @@ class _Controls extends StatelessWidget {
                   label: 'SET PRESET',
                   icon: Icons.tune,
                   onPressed: c.canSetPreset ? () => _setPreset(context) : null,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _ActionButton(
+                  label: 'SELECT PRODUCT',
+                  icon: Icons.category,
+                  onPressed: c.canSelectProduct
+                      ? () => _selectProduct(context)
+                      : null,
                 ),
               ),
               const SizedBox(width: 8),
@@ -509,6 +527,49 @@ class _ActionButton extends StatelessWidget {
         ? FilledButton(onPressed: onPressed, style: style, child: child)
         : FilledButton.tonal(onPressed: onPressed, style: style, child: child);
   }
+}
+
+class _ProductDialog extends StatefulWidget {
+  const _ProductDialog();
+
+  @override
+  State<_ProductDialog> createState() => _ProductDialogState();
+}
+
+class _ProductDialogState extends State<_ProductDialog> {
+  int _productId = 1;
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Chọn Product'),
+    content: DropdownButtonFormField<int>(
+      initialValue: _productId,
+      decoration: const InputDecoration(
+        labelText: 'Product Number',
+        border: OutlineInputBorder(),
+      ),
+      items: List.generate(
+        16,
+        (index) => DropdownMenuItem(
+          value: index + 1,
+          child: Text('Product ${index + 1}'),
+        ),
+      ),
+      onChanged: (value) {
+        if (value != null) setState(() => _productId = value);
+      },
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('HỦY'),
+      ),
+      FilledButton(
+        onPressed: () => Navigator.of(context).pop(_productId),
+        child: const Text('GỬI LỆNH'),
+      ),
+    ],
+  );
 }
 
 class _PresetDialog extends StatefulWidget {
